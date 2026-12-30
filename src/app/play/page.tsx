@@ -238,7 +238,17 @@ interface JassubSubtitleInstance {
 const PLAYBACK_RATE_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 const AUTO_PLAY_NEXT_STORAGE_KEY = 'autoPlayNextEpisode';
 const HARMONY_HLS_PLAYBACK_MODE_KEY = 'harmony_hls_playback_mode';
+const IOS_HLS_PLAYBACK_MODE_KEY = 'ios_hls_playback_mode';
 const NETDISK_HLS_PLAYBACK_MODE_KEY = 'netdisk_hls_playback_mode';
+
+const isIOSWebKitUserAgent = () => {
+  if (typeof navigator === 'undefined') return false;
+  const userAgent = navigator.userAgent || '';
+  return (
+    /iPad|iPhone|iPod/i.test(userAgent) ||
+    (/Macintosh/i.test(userAgent) && navigator.maxTouchPoints > 1)
+  );
+};
 const JASSUB_ASSET_BASE = '/assets/jassub';
 const JASSUB_CJK_FONT_FAMILY = 'noto sans cjk sc';
 const JASSUB_CJK_FONT_URL = `${JASSUB_ASSET_BASE}/NotoSansCJK-Regular.ttc`;
@@ -2200,30 +2210,43 @@ function PlayPageClient() {
   const [videoUrl, setVideoUrl] = useState('');
   const [playbackSourceBadge, setPlaybackSourceBadge] = useState<PlaybackSourceBadge>(null);
 
-  // 鸿蒙浏览器使用原生 HLS 时，video.currentSrc 会保留真实 m3u8，便于浏览器投屏。
+  // 鸿蒙浏览器及 iOS/iPadOS WebKit 使用原生 HLS 时，video.currentSrc 会保留真实 m3u8，
+  // 便于 AirPlay（Apple TV）/ 浏览器内置投屏直接接管播放。
   const [isHarmonyOS] = useState(
     () =>
       typeof navigator !== 'undefined' &&
       /OpenHarmony/i.test(navigator.userAgent)
   );
+  const [isIOSWebKit] = useState(() => isIOSWebKitUserAgent());
+  const supportsNativeHlsSwitch = isHarmonyOS || isIOSWebKit;
+  const nativeHlsModeStorageKey = isIOSWebKit
+    ? IOS_HLS_PLAYBACK_MODE_KEY
+    : HARMONY_HLS_PLAYBACK_MODE_KEY;
   const [harmonyHlsPlaybackMode, setHarmonyHlsPlaybackMode] =
     useState<HarmonyHlsPlaybackMode>(() => {
-      if (
-        typeof navigator === 'undefined' ||
-        !/OpenHarmony/i.test(navigator.userAgent)
-      ) {
+      const harmonyOS =
+        typeof navigator !== 'undefined' &&
+        /OpenHarmony/i.test(navigator.userAgent);
+      const iosWebKit = isIOSWebKitUserAgent();
+      if (!harmonyOS && !iosWebKit) {
         return 'hlsjs';
       }
 
+      const defaultMode: HarmonyHlsPlaybackMode = iosWebKit ? 'native' : 'hlsjs';
       try {
-        const savedMode = localStorage.getItem(HARMONY_HLS_PLAYBACK_MODE_KEY);
-        return savedMode === 'native' ? 'native' : 'hlsjs';
+        const savedMode = localStorage.getItem(
+          iosWebKit ? IOS_HLS_PLAYBACK_MODE_KEY : HARMONY_HLS_PLAYBACK_MODE_KEY
+        );
+        if (savedMode === 'native' || savedMode === 'hlsjs') {
+          return savedMode;
+        }
+        return defaultMode;
       } catch {
-        return 'hlsjs';
+        return defaultMode;
       }
     });
   const nativeHlsAdBlockEnabled =
-    isHarmonyOS &&
+    supportsNativeHlsSwitch &&
     harmonyHlsPlaybackMode === 'native' &&
     externalPlayerAdBlock;
 
@@ -5250,11 +5273,7 @@ function PlayPageClient() {
     const sources = Array.from(video.getElementsByTagName('source'));
     const isHlsJsActive = !!(video as any).hls;
     const userAgent = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-    const isIOSWebKit =
-      /iPad|iPhone|iPod/i.test(userAgent) ||
-      (/Macintosh/i.test(userAgent) &&
-        typeof navigator !== 'undefined' &&
-        navigator.maxTouchPoints > 1);
+    const isIOSWebKit = isIOSWebKitUserAgent();
     const isSafari =
       isIOSWebKit ||
       (/Safari/i.test(userAgent) &&
@@ -5289,6 +5308,7 @@ function PlayPageClient() {
 
     // 始终允许远程播放（AirPlay / Cast）
     video.disableRemotePlayback = false;
+    video.setAttribute('x-webkit-airplay', 'allow');
     // 如果曾经有禁用属性，移除之
     if (video.hasAttribute('disableRemotePlayback')) {
       video.removeAttribute('disableRemotePlayback');
@@ -5374,7 +5394,7 @@ function PlayPageClient() {
     prepareHarmonyHlsReinit();
 
     try {
-      localStorage.setItem(HARMONY_HLS_PLAYBACK_MODE_KEY, mode);
+      localStorage.setItem(nativeHlsModeStorageKey, mode);
     } catch {
       // 隐私模式等场景可能禁用 localStorage，但不应阻止本次切换。
     }
@@ -5396,7 +5416,7 @@ function PlayPageClient() {
 
   const toggleToolbarAdBlock = () => {
     if (
-      isHarmonyOS &&
+      supportsNativeHlsSwitch &&
       harmonyHlsPlaybackMode === 'native' &&
       isHlsPlaybackUrl(videoUrl)
     ) {
@@ -7155,7 +7175,7 @@ function PlayPageClient() {
         getArtplayerVideoType(url, mediaType, source) === 'm3u8' ||
         url.split(/[?#]/)[0].trim().toLowerCase().endsWith('.m3u8');
       const netdiskNative = isHls && isNetdiskNativeHlsActive(source);
-      const harmonyNative = isHls && isHarmonyOS && harmonyHlsPlaybackMode === 'native';
+      const harmonyNative = isHls && supportsNativeHlsSwitch && harmonyHlsPlaybackMode === 'native';
       if (harmonyNative && !netdiskNative) {
         url = buildNativeHlsPlaybackUrl(url, source);
       }
@@ -8536,7 +8556,7 @@ function PlayPageClient() {
       getArtplayerVideoType(url, videoMediaTypeRef.current, currentSourceRef.current);
 
     const needsHarmonyHlsModeReinit =
-      isHarmonyOS &&
+      supportsNativeHlsSwitch &&
       (activeHarmonyHlsPlaybackModeRef.current !== harmonyHlsPlaybackMode ||
         (harmonyHlsPlaybackMode === 'native' &&
           activeNativeHlsAdBlockRef.current !== nativeHlsAdBlockEnabled));
@@ -8589,7 +8609,7 @@ function PlayPageClient() {
         const exposedVideoUrl =
           isNetdiskNativeHlsActive(currentSourceRef.current)
             ? videoUrl
-            : isHarmonyOS && harmonyHlsPlaybackMode === 'native'
+            : supportsNativeHlsSwitch && harmonyHlsPlaybackMode === 'native'
               ? buildNativeHlsPlaybackUrl(videoUrl)
               : videoUrl;
         ensureVideoSource(
@@ -8870,7 +8890,7 @@ function PlayPageClient() {
                 return;
               }
 
-              if (isHarmonyOS && harmonyHlsPlaybackMode === 'native') {
+              if (supportsNativeHlsSwitch && harmonyHlsPlaybackMode === 'native') {
                 if (video.hls) {
                   video.hls.destroy();
                   delete video.hls;
@@ -11580,7 +11600,7 @@ function PlayPageClient() {
           }
         });
 
-        activeHarmonyHlsPlaybackModeRef.current = isHarmonyOS
+        activeHarmonyHlsPlaybackModeRef.current = supportsNativeHlsSwitch
           ? harmonyHlsPlaybackMode
           : 'hlsjs';
         activeNativeHlsAdBlockRef.current = nativeHlsAdBlockEnabled;
@@ -11594,7 +11614,7 @@ function PlayPageClient() {
           const exposedVideoUrl =
             isNetdiskNativeHlsActive(currentSourceRef.current)
               ? videoUrl
-              : isHarmonyOS && harmonyHlsPlaybackMode === 'native'
+              : supportsNativeHlsSwitch && harmonyHlsPlaybackMode === 'native'
                 ? buildNativeHlsPlaybackUrl(videoUrl)
                 : videoUrl;
           ensureVideoSource(
@@ -12835,8 +12855,8 @@ function PlayPageClient() {
                         </span>
                       </button>
 
-                      {/* 鸿蒙 HLS.js 开关：关闭后使用原生 HLS，便于浏览器投屏 */}
-                      {isHarmonyOS && isHlsPlaybackUrl(videoUrl) && (
+                      {/* 鸿蒙 / iOS HLS.js 开关：关闭后使用原生 HLS，便于 AirPlay / 浏览器投屏 */}
+                      {supportsNativeHlsSwitch && isHlsPlaybackUrl(videoUrl) && (
                         <button
                           type='button'
                           onClick={() =>
